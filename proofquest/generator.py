@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
 import re
+import shutil
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from .dep_graph import topological_order
@@ -2971,10 +2976,82 @@ def write_game(game: Game, output_dir: Path) -> list[Path]:
         )
     )
 
-    written: list[Path] = []
-    for relative, content in files:
-        path = output_dir / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        written.append(path)
-    return written
+    _publish_game(output_dir, dict(files))
+    return [output_dir / relative for relative, _ in files]
+
+
+_MANIFEST = ".proofquest-files.json"
+
+
+def _output_path(root: Path, name: str) -> Path:
+    relative = Path(name)
+    if relative.anchor or ".." in relative.parts or relative.as_posix() != name:
+        raise GenerationError(f"Invalid generated path: {name}")
+    path = root
+    for part in relative.parts:
+        path /= part
+        if path.is_symlink():
+            raise GenerationError(f"Refusing to follow output symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise GenerationError(f"Expected a regular file: {path}")
+    return path
+
+
+def _stale_files(root: Path, files: dict[str, str]) -> list[str]:
+    manifest = _output_path(root, _MANIFEST)
+    if not manifest.exists():
+        return []
+    previous = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(previous, dict):
+        raise GenerationError(f"Invalid game manifest: {manifest}")
+
+    stale = []
+    for name, digest in previous.items():
+        # Only generated Lean modules vary between games. Never prune other paths.
+        if name in files or not re.fullmatch(
+            r"Game/(?:Levels/(?:[^/]+/)?[^/]+|Generated/[^/]+)\.lean", name
+        ):
+            continue
+        path = _output_path(root, name)
+        if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            stale.append(name)
+    return stale
+
+
+def _publish_game(root: Path, files: dict[str, str]) -> None:
+    """Stage all writes, then install files with backups for rollback."""
+    stale = set(_stale_files(root, files))
+    root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=root, prefix=".proofquest-"))
+    staged = work / "new"
+    rollback = ExitStack()
+    try:
+        hashes = {}
+        for name, content in files.items():
+            _output_path(root, name)
+            path = staged / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (staged / _MANIFEST).write_text(
+            json.dumps(hashes, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+
+        for name in [*sorted(stale), *files, _MANIFEST]:
+            target = root / name
+            if target.exists():
+                backup = work / "old" / name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                target.replace(backup)
+                rollback.callback(backup.replace, target)
+            if name in stale:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (staged / name).replace(target)
+            rollback.callback(target.unlink, missing_ok=True)
+    except BaseException:
+        # Leave backups available for recovery if rollback itself fails.
+        rollback.close()
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    shutil.rmtree(work, ignore_errors=True)
